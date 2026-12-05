@@ -216,3 +216,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Battleship reconnection token
+.battleship_session.json
+.battleship_session.tmp
+
+# Local Battleship reconnection tokens
+.battleship_session_*.json
+.battleship_session_*.tmp
+
+# Legacy session files
+.battleship_session.json
+.battleship_session.tmp

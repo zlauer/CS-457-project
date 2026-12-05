@@ -10,14 +10,32 @@ Uses:
     - newline-delimited JSON messages
     - protocol.py for shared message and fleet validation
 
-The server manages the lobby, ship placement, turns, shots,
-board updates, wins, and disconnects.
+The server manages:
+    - Player connections and the lobby
+    - Ship placement
+    - Turns, shots, hits, and wins
+    - Temporary disconnects and player reconnection
+
+Reconnection behavior:
+    - Each player receives a unique session token.
+    - Disconnected players remain in server memory.
+    - Players have 60 seconds to reconnect.
+    - A valid token restores the original player record.
+    - An expired reconnection window results in a forfeit
+      if the game has already started.
+
+Important:
+    Game state is preserved only while this server process
+    remains running. It is not saved across server restarts.
 """
 
 import argparse
+import hmac
 import json
+import secrets
 import selectors
 import socket
+import time
 
 from protocol import (
     BOARD_SIZE,
@@ -38,9 +56,15 @@ from protocol import (
 HOST = "0.0.0.0"
 DEFAULT_PORT = 5000
 
+# A disconnected player has this many seconds to reconnect.
+RECONNECT_TIMEOUT = 60
+
 selector = selectors.DefaultSelector()
 
 # Player information is stored by server-assigned player ID.
+#
+# Disconnected players remain in this dictionary until their
+# reconnection deadline expires.
 players = {}
 
 game_started = False
@@ -57,7 +81,11 @@ last_move = None
 # ---------------------------------------------------------------------
 
 def queue_message(client_socket, client_data, message):
-    """Add a message to a client's output buffer."""
+    """Add a message to a connected client's output buffer."""
+
+    # A disconnected player does not currently have a socket.
+    if client_socket is None:
+        return
 
     encoded = encode_message(message)
     client_data["output_buffer"] += encoded
@@ -68,6 +96,7 @@ def queue_message(client_socket, client_data, message):
             selectors.EVENT_READ | selectors.EVENT_WRITE,
             client_data,
         )
+
     except (KeyError, ValueError, OSError):
         # The client may already have disconnected.
         pass
@@ -78,7 +107,12 @@ def send_to_player(player_id, msg_type, payload=None):
 
     player = players.get(player_id)
 
-    if player is None:
+    if player is None or not player["connected"]:
+        return
+
+    client_socket = player["socket"]
+
+    if client_socket is None:
         return
 
     message = make_message(
@@ -88,14 +122,14 @@ def send_to_player(player_id, msg_type, payload=None):
     )
 
     queue_message(
-        player["socket"],
+        client_socket,
         player,
         message,
     )
 
 
 def broadcast_message(msg_type, payload=None):
-    """Send the same message to every connected player."""
+    """Send the same protocol message to every connected player."""
 
     for player_id in list(players):
         send_to_player(player_id, msg_type, payload)
@@ -159,18 +193,23 @@ def send_state_update():
 
     for player_id, player in list(players.items()):
 
+        # Do not attempt to send data over a disconnected socket.
         if not player["connected"]:
             continue
 
         if game_over:
             stage = "game_over"
+
         elif game_started:
             stage = "playing"
+
         elif len(players) == 2:
+
             if player["ready"]:
                 stage = "waiting_for_opponent"
             else:
                 stage = "placing_ships"
+
         else:
             stage = "waiting_for_players"
 
@@ -180,6 +219,9 @@ def send_state_update():
             "your_board": get_player_board(player_id),
             "opponent_board": get_opponent_board(player_id),
             "last_move": last_move,
+
+            # The client can save this token for later reconnection.
+            "session_id": player["session_id"],
         }
 
         opponent_id = 2 if player_id == 1 else 1
@@ -197,7 +239,40 @@ def send_state_update():
 
 
 # ---------------------------------------------------------------------
-# Lobby and connection handling
+# Player record creation
+# ---------------------------------------------------------------------
+
+def create_player_record(client_socket, client_data, player_id, name):
+    """
+    Register a new player.
+
+    The player's game information and connection information are
+    stored together so the same record can be retained after a
+    temporary disconnect.
+    """
+
+    client_data["player_id"] = player_id
+    client_data["name"] = name
+
+    client_data["fleet"] = {}
+    client_data["shots"] = set()
+    client_data["hits"] = set()
+    client_data["ready"] = False
+
+    client_data["connected"] = True
+    client_data["socket"] = client_socket
+
+    # Generate a cryptographically secure token for reconnection.
+    client_data["session_id"] = secrets.token_urlsafe(32)
+
+    # No timeout is active while the player is connected.
+    client_data["disconnect_deadline"] = None
+
+    return client_data
+
+
+# ---------------------------------------------------------------------
+# Lobby and initial connection handling
 # ---------------------------------------------------------------------
 
 def handle_connect(client_socket, client_data, message):
@@ -217,6 +292,7 @@ def handle_connect(client_socket, client_data, message):
             client_data,
             "The game is full or has already started.",
         )
+
         client_data["close_after_write"] = True
         return
 
@@ -234,38 +310,36 @@ def handle_connect(client_socket, client_data, message):
         if pid not in players
     )
 
-    client_data["player_id"] = player_id
-    client_data["name"] = player_name
-    client_data["fleet"] = {}
-    client_data["shots"] = set()
-    client_data["hits"] = set()
-    client_data["ready"] = False
-    client_data["connected"] = True
+    player = create_player_record(
+        client_socket,
+        client_data,
+        player_id,
+        player_name,
+    )
 
-    players[player_id] = client_data
+    players[player_id] = player
 
     print(
         f"{player_name} connected as Player {player_id}."
     )
 
     if len(players) == 1:
+
+        # Include the session token in the initial response.
         send_to_player(
             player_id,
             "LOBBY_WAIT",
             {
-                "message": "Waiting for another player."
+                "message": "Waiting for another player.",
+                "session_id": player["session_id"],
             },
         )
 
     else:
-        print("Both players connected. Ship placement can begin.")
 
-        broadcast_message(
-            "STATE_UPDATE",
-            {
-                "stage": "placing_ships",
-                "message": "Both players connected. Place your ships.",
-            },
+        print(
+            "Both players connected. "
+            "Ship placement can begin."
         )
 
         send_state_update()
@@ -282,7 +356,233 @@ def send_to_client_error(client_socket, client_data, error_text):
         payload={"message": error_text},
     )
 
-    queue_message(client_socket, client_data, message)
+    queue_message(
+        client_socket,
+        client_data,
+        message,
+    )
+
+
+# ---------------------------------------------------------------------
+# Reconnection handling
+# ---------------------------------------------------------------------
+
+def handle_reconnect(client_socket, client_data, message):
+    """
+    Restore a disconnected player using their session token.
+
+    The original player dictionary is reused. This preserves the
+    player's fleet, shots, hits, readiness, and player ID.
+    """
+
+    if client_data["player_id"] is not None:
+        send_to_client_error(
+            client_socket,
+            client_data,
+            "This connection is already registered.",
+        )
+        return
+
+    session_id = message.get("payload", {}).get("session_id")
+
+    if not isinstance(session_id, str):
+        send_reconnect_failed(
+            client_socket,
+            client_data,
+            "A valid session token is required.",
+        )
+        return
+
+    # Find the player whose saved session token matches.
+    matching_player = None
+
+    for player in players.values():
+
+        if hmac.compare_digest(
+            player["session_id"],
+            session_id,
+        ):
+            matching_player = player
+            break
+
+    if matching_player is None:
+        send_reconnect_failed(
+            client_socket,
+            client_data,
+            "The session token was not recognized.",
+        )
+        return
+
+    player_id = matching_player["player_id"]
+
+    # A connected player cannot be taken over by another connection.
+    if matching_player["connected"]:
+        send_reconnect_failed(
+            client_socket,
+            client_data,
+            "This player is already connected.",
+        )
+        return
+
+    # Verify that the player's reconnection window has not expired.
+    deadline = matching_player["disconnect_deadline"]
+
+    if deadline is None or time.monotonic() >= deadline:
+
+        send_reconnect_failed(
+            client_socket,
+            client_data,
+            "The reconnection window has expired.",
+        )
+
+        # Process the expired player immediately.
+        check_reconnection_timeouts()
+        return
+
+    # Reuse the original player record instead of creating a new one.
+    #
+    # This is what preserves the player's game state.
+    matching_player["socket"] = client_socket
+    matching_player["address"] = client_data["address"]
+    matching_player["input_buffer"] = client_data["input_buffer"]
+    matching_player["output_buffer"] = client_data["output_buffer"]
+
+    matching_player["connected"] = True
+    matching_player["disconnect_deadline"] = None
+    matching_player["close_after_write"] = False
+
+    # Associate the new socket with the original player record.
+    try:
+        selector.modify(
+            client_socket,
+            selectors.EVENT_READ,
+            matching_player,
+        )
+
+    except (KeyError, ValueError, OSError):
+        matching_player["connected"] = False
+        matching_player["socket"] = None
+        matching_player["disconnect_deadline"] = (
+            time.monotonic() + RECONNECT_TIMEOUT
+        )
+
+        return
+
+    print(
+        f"{matching_player['name']} (Player {player_id}) "
+        "reconnected."
+    )
+
+    # Confirm the reconnection to the returning player.
+    send_to_player(
+        player_id,
+        "RECONNECT_SUCCESS",
+        {
+            "message": "You have successfully reconnected.",
+            "player_id": player_id,
+            "session_id": matching_player["session_id"],
+        },
+    )
+
+    # Notify the other player.
+    opponent_id = 2 if player_id == 1 else 1
+
+    if opponent_id in players:
+        send_to_player(
+            opponent_id,
+            "OPPONENT_RECONNECTED",
+            {
+                "message": (
+                    f"{matching_player['name']} has reconnected."
+                ),
+                "player_id": player_id,
+            },
+        )
+
+    # Send the returning player the current game state.
+    send_state_update()
+
+
+def send_reconnect_failed(client_socket, client_data, reason):
+    """Notify a client that reconnection was unsuccessful."""
+
+    message = make_message(
+        "RECONNECT_FAILED",
+        payload={"message": reason},
+    )
+
+    queue_message(
+        client_socket,
+        client_data,
+        message,
+    )
+
+    # Close this temporary connection after its response is sent.
+    client_data["close_after_write"] = True
+
+
+def check_reconnection_timeouts():
+    """
+    Check whether any disconnected player's grace period has expired.
+
+    This function is called periodically by the server event loop.
+    """
+
+    now = time.monotonic()
+
+    for player_id, player in list(players.items()):
+
+        if player["connected"]:
+            continue
+
+        deadline = player["disconnect_deadline"]
+
+        if deadline is None or now < deadline:
+            continue
+
+        print(
+            f"Player {player_id} ({player['name']}) "
+            "has exceeded the reconnection time limit."
+        )
+
+        opponent_id = 2 if player_id == 1 else 1
+        opponent = players.get(opponent_id)
+
+        # Remove the expired player's session.
+        players.pop(player_id, None)
+
+        if game_started and not game_over:
+
+            if opponent is not None and opponent["connected"]:
+
+                finish_game(
+                    winner_id=opponent_id,
+                    reason=(
+                        "Your opponent did not reconnect "
+                        "within 60 seconds. You win by forfeit."
+                    ),
+                )
+
+            else:
+                print(
+                    "The game cannot continue because "
+                    "both players are disconnected."
+                )
+
+        elif opponent is not None and opponent["connected"]:
+
+            # If the game had not started, the remaining player
+            # can wait for a new opponent.
+            send_to_player(
+                opponent_id,
+                "LOBBY_WAIT",
+                {
+                    "message": (
+                        "The other player's reconnection window "
+                        "expired. Waiting for another player."
+                    ),
+                },
+            )
 
 
 # ---------------------------------------------------------------------
@@ -294,7 +594,7 @@ def handle_place_ships(player_id, message):
 
     player = players.get(player_id)
 
-    if player is None:
+    if player is None or not player["connected"]:
         return
 
     if game_started:
@@ -339,14 +639,22 @@ def handle_place_ships(player_id, message):
         "STATE_UPDATE",
         {
             "stage": "waiting_for_opponent",
-            "message": "Your fleet has been accepted. Waiting for the other player.",
+            "message": (
+                "Your fleet has been accepted. "
+                "Waiting for the other player."
+            ),
+            "session_id": player["session_id"],
         },
     )
 
-    # Begin only after both fleets have been accepted.
-    if len(players) == 2 and all(
-        player_data["ready"]
-        for player_data in players.values()
+    # Begin only after both players have connected and both fleets
+    # have been accepted.
+    if (
+        len(players) == 2
+        and all(
+            player_data["connected"] and player_data["ready"]
+            for player_data in players.values()
+        )
     ):
         start_game()
 
@@ -356,6 +664,15 @@ def start_game():
 
     global game_started
     global active_player
+
+    if len(players) != 2:
+        return
+
+    if not all(
+        player["connected"] and player["ready"]
+        for player in players.values()
+    ):
+        return
 
     game_started = True
     active_player = 1
@@ -367,7 +684,10 @@ def start_game():
             player_id,
             "GAME_START",
             {
-                "message": "Both fleets are ready. The game has started.",
+                "message": (
+                    "Both fleets are ready. "
+                    "The game has started."
+                ),
                 "active_player": active_player,
             },
         )
@@ -387,14 +707,35 @@ def handle_move(player_id, message):
 
     player = players.get(player_id)
 
-    if player is None:
+    if player is None or not player["connected"]:
         return
 
     if not game_started or game_over:
         send_to_player(
             player_id,
             "ERROR",
-            {"message": "The game is not currently accepting moves."},
+            {
+                "message": (
+                    "The game is not currently accepting moves."
+                )
+            },
+        )
+        return
+
+    # Pause gameplay if either player is disconnected.
+    if not all(
+        player_data["connected"]
+        for player_data in players.values()
+    ):
+        send_to_player(
+            player_id,
+            "ERROR",
+            {
+                "message": (
+                    "The game is paused while your opponent "
+                    "is disconnected."
+                )
+            },
         )
         return
 
@@ -413,7 +754,7 @@ def handle_move(player_id, message):
         send_to_player(
             player_id,
             "ERROR",
-            {"message": "Your opponent is no longer connected."},
+            {"message": "Your opponent is no longer available."},
         )
         return
 
@@ -431,7 +772,11 @@ def handle_move(player_id, message):
         send_to_player(
             player_id,
             "ERROR",
-            {"message": "MOVE requires integer row and col values."},
+            {
+                "message": (
+                    "MOVE requires integer row and col values."
+                )
+            },
         )
         return
 
@@ -452,7 +797,11 @@ def handle_move(player_id, message):
         send_to_player(
             player_id,
             "ERROR",
-            {"message": "You have already fired at that coordinate."},
+            {
+                "message": (
+                    "You have already fired at that coordinate."
+                )
+            },
         )
         return
 
@@ -464,6 +813,7 @@ def handle_move(player_id, message):
         opponent_ship_cells.update(cells)
 
     if target in opponent_ship_cells:
+
         player["hits"].add(target)
         result = "HIT"
 
@@ -473,6 +823,7 @@ def handle_move(player_id, message):
         )
 
     else:
+
         result = "MISS"
 
         print(
@@ -484,7 +835,9 @@ def handle_move(player_id, message):
     sunk_ship = None
 
     if result == "HIT":
+
         for ship_name, cells in opponent["fleet"].items():
+
             if set(cells).issubset(player["hits"]):
                 sunk_ship = ship_name
                 break
@@ -502,6 +855,7 @@ def handle_move(player_id, message):
     total_ship_cells = sum(FLEET.values())
 
     if len(player["hits"]) == total_ship_cells:
+
         finish_game(
             winner_id=player_id,
             reason="All opponent ships have been sunk.",
@@ -516,7 +870,7 @@ def handle_move(player_id, message):
 # ---------------------------------------------------------------------
 
 def finish_game(winner_id, reason):
-    """Declare a winner and notify both players."""
+    """Declare a winner and notify all connected players."""
 
     global game_over
     global active_player
@@ -532,14 +886,13 @@ def finish_game(winner_id, reason):
     if winner is None:
         return
 
-    loser_id = 2 if winner_id == 1 else 1
-
     print(
         f"Player {winner_id} ({winner['name']}) wins! "
         f"{reason}"
     )
 
     for player_id in list(players):
+
         send_to_player(
             player_id,
             "GAME_OVER",
@@ -556,17 +909,27 @@ def finish_game(winner_id, reason):
 # ---------------------------------------------------------------------
 
 def close_client(client_socket, notify_opponent=True):
-    """Unregister and close a client socket."""
+    """
+    Unregister and close a client socket.
 
-    global game_over
-    global active_player
+    Unlike the original implementation, this function does not
+    immediately remove a disconnected player from the game.
+
+    Instead, it preserves the player's record and starts the
+    reconnection timer.
+    """
 
     try:
-        client_data = selector.get_key(client_socket).data
+        selector_key = selector.get_key(client_socket)
+        client_data = selector_key.data
 
     except (KeyError, ValueError, OSError):
-        # The socket may already be closed or unregistered.
-        client_socket.close()
+
+        try:
+            client_socket.close()
+        except OSError:
+            pass
+
         return
 
     try:
@@ -575,61 +938,70 @@ def close_client(client_socket, notify_opponent=True):
     except (KeyError, ValueError, OSError):
         pass
 
-    client_socket.close()
+    try:
+        client_socket.close()
+
+    except OSError:
+        pass
 
     if client_data is None:
-        print("Warning: Connection has no associated client data.")
         return
 
     player_id = client_data["player_id"]
 
+    # This connection never registered as a player.
     if player_id is None:
         return
 
-    player = players.pop(player_id, None)
+    player = players.get(player_id)
 
-    if player is None:
+    # Make sure this is still the player's active socket.
+    if player is not client_data:
         return
 
+    # During server shutdown, simply close the connection.
+    if not notify_opponent:
+
+        player["connected"] = False
+        player["socket"] = None
+        player["disconnect_deadline"] = None
+        return
+
+    # Preserve the player's game information.
     player["connected"] = False
+    player["socket"] = None
+
+    # Start the 60-second reconnection window.
+    player["disconnect_deadline"] = (
+        time.monotonic() + RECONNECT_TIMEOUT
+    )
 
     print(
         f"{player['name']} (Player {player_id}) disconnected."
     )
 
-    if not notify_opponent:
-        return
-
     opponent_id = 2 if player_id == 1 else 1
     opponent = players.get(opponent_id)
 
-    if opponent is None:
-        return
-
-    if game_started and not game_over:
-        game_over = True
-        active_player = None
+    if opponent is not None and opponent["connected"]:
 
         send_to_player(
             opponent_id,
-            "GAME_OVER",
+            "OPPONENT_DISCONNECTED",
             {
-                "winner_id": opponent_id,
-                "winner_name": opponent["name"],
-                "reason": "Your opponent disconnected. You win by forfeit.",
+                "message": (
+                    f"{player['name']} disconnected. "
+                    "Waiting up to 60 seconds for reconnection."
+                ),
+                "player_id": player_id,
+                "timeout": RECONNECT_TIMEOUT,
             },
         )
 
-        print(f"Player {opponent_id} wins by forfeit.")
-
-    else:
-        send_to_player(
-            opponent_id,
-            "LOBBY_WAIT",
-            {
-                "message": "The other player disconnected. Waiting for another player."
-            },
-        )
+    print(
+        f"Player {player_id} has "
+        f"{RECONNECT_TIMEOUT} seconds to reconnect."
+    )
 
 
 # ---------------------------------------------------------------------
@@ -653,142 +1025,56 @@ def process_message(client_socket, client_data, message):
     player_id = client_data["player_id"]
 
     if msg_type == "CONNECT":
+
         handle_connect(
             client_socket,
             client_data,
             message,
         )
 
+    elif msg_type == "RECONNECT":
+
+        handle_reconnect(
+            client_socket,
+            client_data,
+            message,
+        )
+
     elif msg_type == "DISCONNECT":
+
         close_client(client_socket)
         return
 
     elif player_id is None:
+
         send_to_client_error(
             client_socket,
             client_data,
-            "Send CONNECT before sending game messages.",
+            "Send CONNECT or RECONNECT before game messages.",
         )
 
     elif msg_type == "PLACE_SHIPS":
-        handle_place_ships(player_id, message)
+
+        handle_place_ships(
+            player_id,
+            message,
+        )
 
     elif msg_type == "MOVE":
-        handle_move(player_id, message)
+
+        handle_move(
+            player_id,
+            message,
+        )
 
     else:
+
         send_to_player(
             player_id,
             "ERROR",
-            {"message": f"Message type {msg_type} is not valid here."},
-        )
-
-
-
-def close_client(client_socket, notify_opponent=True):
-    """
-    Unregister and close a client socket.
-
-    If a player disconnects during an active game, the remaining
-    player wins by forfeit.
-    """
-
-    global game_over
-    global active_player
-
-    # Retrieve the client's information before closing the socket.
-    try:
-        client_data = selector.get_key(client_socket).data
-
-    except (KeyError, ValueError, OSError):
-        # The socket may already have been unregistered or closed.
-        client_socket.close()
-        return
-
-    # Make sure this is an actual client connection.
-    if client_data is None:
-        print("Warning: Connection has no associated client data.")
-
-        try:
-            selector.unregister(client_socket)
-        except (KeyError, ValueError, OSError):
-            pass
-
-        client_socket.close()
-        return
-
-    player_id = client_data["player_id"]
-
-    # Unregister the socket before closing it.
-    try:
-        selector.unregister(client_socket)
-
-    except (KeyError, ValueError, OSError):
-        pass
-
-    # Close the socket.
-    client_socket.close()
-
-    # A connection that hasn't joined the game has no player ID.
-    if player_id is None:
-        return
-
-    # Remove the disconnected player from the active player list.
-    player = players.pop(player_id, None)
-
-    if player is None:
-        return
-
-    player["connected"] = False
-
-    print(
-        f"{player['name']} (Player {player_id}) disconnected."
-    )
-
-    # Don't notify the opponent during server shutdown.
-    if not notify_opponent:
-        return
-
-    opponent_id = 2 if player_id == 1 else 1
-    opponent = players.get(opponent_id)
-
-    if opponent is None:
-        return
-
-    # If a player disconnects during an active game,
-    # the remaining player wins by forfeit.
-    if game_started and not game_over:
-
-        game_over = True
-        active_player = None
-
-        send_to_player(
-            opponent_id,
-            "GAME_OVER",
-            {
-                "winner_id": opponent_id,
-                "winner_name": opponent["name"],
-                "reason": (
-                    "Your opponent disconnected. "
-                    "You win by forfeit."
-                ),
-            },
-        )
-
-        print(
-            f"Player {opponent_id} wins by forfeit."
-        )
-
-    else:
-        # If the game hasn't started, notify the remaining player
-        # that another player is needed.
-        send_to_player(
-            opponent_id,
-            "LOBBY_WAIT",
             {
                 "message": (
-                    "The other player disconnected. "
-                    "Waiting for another player."
+                    f"Message type {msg_type} is not valid here."
                 )
             },
         )
@@ -827,7 +1113,11 @@ def read_client(client_socket, client_data):
         try:
             message = decode_message(raw_message)
 
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+        ):
             send_to_client_error(
                 client_socket,
                 client_data,
@@ -841,12 +1131,16 @@ def read_client(client_socket, client_data):
             message,
         )
 
-        # The message may have caused the socket to close.
+        # A RECONNECT message changes the selector's data from
+        # the temporary connection record to the original player
+        # record. Retrieve the current data after every message.
         try:
-            selector.get_key(client_socket)
+            selector_key = selector.get_key(client_socket)
 
         except (KeyError, ValueError, OSError):
             return
+
+        client_data = selector_key.data
 
         if client_data["close_after_write"]:
             return
@@ -879,6 +1173,7 @@ def write_client(client_socket, client_data):
     if not client_data["output_buffer"]:
 
         if client_data["close_after_write"]:
+
             close_client(
                 client_socket,
                 notify_opponent=False,
@@ -915,15 +1210,23 @@ def accept_connection(server_socket):
     client_data = {
         "address": client_address,
         "socket": client_socket,
+
         "player_id": None,
         "name": None,
+
         "input_buffer": b"",
         "output_buffer": b"",
+
         "fleet": {},
         "shots": set(),
         "hits": set(),
+
         "ready": False,
         "connected": True,
+
+        "session_id": None,
+        "disconnect_deadline": None,
+
         "close_after_write": False,
     }
 
@@ -933,8 +1236,9 @@ def accept_connection(server_socket):
         client_data,
     )
 
-    print(f"New connection from {client_address}.")
-
+    print(
+        f"New connection from {client_address}."
+    )
 
 
 # ---------------------------------------------------------------------
@@ -965,13 +1269,18 @@ def start_server(host, port):
         data=None,
     )
 
-    print(f"Battleship server listening on {host}:{port}")
+    print(
+        f"Battleship server listening on {host}:{port}"
+    )
     print("Waiting for two players...")
 
     try:
+
         while True:
 
-            events = selector.select()
+            # A timeout allows the server to check reconnection
+            # deadlines even when no sockets have activity.
+            events = selector.select(timeout=1.0)
 
             for key, mask in events:
 
@@ -979,39 +1288,58 @@ def start_server(host, port):
 
                 # Handle new incoming connections.
                 if current_socket is server_socket:
+
                     accept_connection(server_socket)
                     continue
 
                 client_data = key.data
 
                 if mask & selectors.EVENT_READ:
+
                     read_client(
                         current_socket,
                         client_data,
                     )
 
-                # A read event may have closed or unregistered the socket.
+                # A read event may have closed or unregistered
+                # the socket, so verify it is still registered.
                 try:
                     selector.get_key(current_socket)
+
                 except (KeyError, ValueError, OSError):
                     continue
 
                 if mask & selectors.EVENT_WRITE:
+
+                    # Retrieve the latest selector data. This matters
+                    # when a RECONNECT message replaces the temporary
+                    # connection record with the original player record.
+                    current_data = selector.get_key(
+                        current_socket
+                    ).data
+
                     write_client(
                         current_socket,
-                        client_data,
+                        current_data,
                     )
 
+            # Check for expired reconnection windows.
+            check_reconnection_timeouts()
+
     except KeyboardInterrupt:
+
         print("\nServer shutting down.")
 
     finally:
-        # Iterate over SelectorKey values, not integer file descriptors.
+
+        # Close all client connections without starting new
+        # reconnection timers during server shutdown.
         for selector_key in list(selector.get_map().values()):
 
             client_socket = selector_key.fileobj
 
             if client_socket is not server_socket:
+
                 close_client(
                     client_socket,
                     notify_opponent=False,
@@ -1019,6 +1347,7 @@ def start_server(host, port):
 
         try:
             selector.unregister(server_socket)
+
         except (KeyError, ValueError, OSError):
             pass
 
@@ -1031,6 +1360,8 @@ def start_server(host, port):
 # ---------------------------------------------------------------------
 
 def main():
+    """Parse command-line arguments and start the server."""
+
     parser = argparse.ArgumentParser(
         description="Battleship game server."
     )
@@ -1039,7 +1370,10 @@ def main():
         "-i",
         "--hostname",
         default=HOST,
-        help="IP address/interface to listen on (default: 0.0.0.0).",
+        help=(
+            "IP address/interface to listen on "
+            "(default: 0.0.0.0)."
+        ),
     )
 
     parser.add_argument(
