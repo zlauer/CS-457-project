@@ -249,6 +249,30 @@ class TestClientMessageValidation(unittest.TestCase):
         self.assertTrue(valid)
         self.assertIsNone(error)
 
+    def test_valid_reconnect_message(self):
+        """A reconnect message with a valid session token should pass."""
+        message = make_message(
+            "RECONNECT",
+            payload={"session_id": "a" * 32},
+        )
+
+        valid, error = validate_client_message(message)
+
+        self.assertTrue(valid)
+        self.assertIsNone(error)
+
+    def test_invalid_reconnect_message(self):
+        """A reconnect message with a short session token should fail."""
+        message = make_message(
+            "RECONNECT",
+            payload={"session_id": "short"},
+        )
+
+        valid, error = validate_client_message(message)
+
+        self.assertFalse(valid)
+        self.assertIsNotNone(error)
+
     def test_invalid_connect_message(self):
         message = make_message(
             "CONNECT",
