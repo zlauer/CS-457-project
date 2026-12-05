@@ -15,12 +15,15 @@ Features:
     - Game results
     - Individual session-token storage
     - Reconnection after unexpected disconnects
+    - Rejecting input entered when it is not the player's turn
 """
 
 import argparse
 import hashlib
 import json
+import select
 import socket
+import sys
 import time
 
 from collections import deque
@@ -41,11 +44,7 @@ from protocol import (
 # Reconnection configuration
 # ---------------------------------------------------------------------
 
-# The server allows 60 seconds for a disconnected player to return.
-# We use a slightly shorter client timeout to avoid racing the server.
 RECONNECT_TIMEOUT = 55
-
-# Seconds between reconnection attempts.
 RECONNECT_INTERVAL = 2
 
 
@@ -54,18 +53,12 @@ RECONNECT_INTERVAL = 2
 # ---------------------------------------------------------------------
 
 def get_session_file(player_name, hostname, port):
-    """
-    Generate a unique session filename for each player and server.
-
-    This prevents multiple clients running from the same directory
-    from overwriting each other's reconnection tokens.
-    """
+    """Generate a unique session filename for each player and server."""
 
     session_key = (
         f"{player_name.strip().casefold()}|{hostname}|{port}"
     )
 
-    # Hash the player/server combination to create a safe filename.
     session_hash = hashlib.sha256(
         session_key.encode("utf-8")
     ).hexdigest()[:16]
@@ -77,11 +70,7 @@ def get_session_file(player_name, hostname, port):
 
 
 def save_session(session_id, player_name, hostname, port):
-    """
-    Save the server-issued session token locally.
-
-    Each player/server combination receives its own session file.
-    """
+    """Save the server-issued session token locally."""
 
     if not session_id:
         return
@@ -100,7 +89,6 @@ def save_session(session_id, player_name, hostname, port):
     }
 
     try:
-        # Write to a temporary file before replacing the old file.
         temporary_file = session_file.with_suffix(".tmp")
 
         with temporary_file.open("w", encoding="utf-8") as file:
@@ -109,18 +97,11 @@ def save_session(session_id, player_name, hostname, port):
         temporary_file.replace(session_file)
 
     except OSError as error:
-        print(
-            f"\nWarning: Could not save your session: {error}"
-        )
+        print(f"\nWarning: Could not save your session: {error}")
 
 
 def load_session(hostname, port, player_name):
-    """
-    Load the session belonging to the specified player and server.
-
-    Returns the session dictionary, or None if no usable session
-    is available.
-    """
+    """Load the session belonging to the specified player and server."""
 
     session_file = get_session_file(
         player_name,
@@ -143,9 +124,7 @@ def load_session(hostname, port, player_name):
         return session_data
 
     except (OSError, json.JSONDecodeError):
-        print(
-            "\nWarning: The saved session file could not be read."
-        )
+        print("\nWarning: The saved session file could not be read.")
         return None
 
 
@@ -162,18 +141,11 @@ def clear_session(player_name, hostname, port):
         session_file.unlink(missing_ok=True)
 
     except OSError as error:
-        print(
-            f"\nWarning: Could not remove your session: {error}"
-        )
+        print(f"\nWarning: Could not remove your session: {error}")
 
 
 def remember_session(message, player_name, hostname, port):
-    """
-    Extract and save a session token from a server message.
-
-    The server may include the token in the message payload or
-    at the top level of the message.
-    """
+    """Extract and save a session token from a server message."""
 
     payload = message.get("payload", {})
 
@@ -212,7 +184,6 @@ class MessageConnection:
             timeout=5,
         )
 
-        # Remove the connection timeout after connecting.
         self.socket.settimeout(None)
 
         self.input_buffer = b""
@@ -290,11 +261,7 @@ def display_message(message):
 
 
 def handle_notification(message):
-    """
-    Display notifications about the other player's connection.
-
-    Returns True if the message was a notification.
-    """
+    """Display notifications about the other player's connection."""
 
     msg_type = message.get("msg_type")
 
@@ -328,13 +295,7 @@ def connect_player(
     hostname,
     port,
 ):
-    """
-    Send CONNECT and wait for the server to assign a player ID.
-
-    Returns:
-        player_id
-        Any STATE_UPDATE received during registration.
-    """
+    """Send CONNECT and wait for the server to assign a player ID."""
 
     connection.send(
         make_message(
@@ -415,12 +376,7 @@ def reconnect_player(
     hostname,
     port,
 ):
-    """
-    Send RECONNECT using the previously saved session token.
-
-    The server should associate the new TCP connection with the
-    original player record.
-    """
+    """Reconnect using the previously saved session token."""
 
     connection.send(
         make_message(
@@ -493,12 +449,7 @@ def attempt_reconnection(
     hostname,
     port,
 ):
-    """
-    Retry reconnecting until the server's grace period expires.
-
-    Each attempt creates a new TCP connection and sends the saved
-    session token.
-    """
+    """Retry reconnecting until the server's grace period expires."""
 
     session_id = session_data["session_id"]
     player_name = session_data.get("player_name", "Player")
@@ -506,7 +457,6 @@ def attempt_reconnection(
     start_time = time.monotonic()
 
     print_separator()
-    print("CONNECTION LOST")
     print(
         f"Attempting to reconnect for up to "
         f"{RECONNECT_TIMEOUT} seconds..."
@@ -531,7 +481,6 @@ def attempt_reconnection(
                 port,
             )
 
-            # The server sends the restored state after success.
             while True:
 
                 message = connection.receive()
@@ -549,10 +498,7 @@ def attempt_reconnection(
                     continue
 
                 if msg_type == "STATE_UPDATE":
-                    print(
-                        "\nYour previous game state is ready."
-                    )
-
+                    print("\nYour previous game state is ready.")
                     return connection, player_id, message
 
                 if msg_type == "GAME_OVER":
@@ -596,10 +542,7 @@ def attempt_reconnection(
             if remaining <= 0:
                 break
 
-            print(
-                f"\nReconnect attempt failed: {error}"
-            )
-
+            print(f"\nReconnect attempt failed: {error}")
             print(
                 f"Trying again in {RECONNECT_INTERVAL} seconds..."
             )
@@ -619,11 +562,7 @@ def attempt_reconnection(
 # ---------------------------------------------------------------------
 
 def wait_for_ship_placement(connection):
-    """
-    Wait until the server reports that both players are connected.
-
-    Returns the STATE_UPDATE message reporting the new stage.
-    """
+    """Wait until the server reports that both players are connected."""
 
     print("\nWaiting for another player...")
 
@@ -668,12 +607,7 @@ def wait_for_ship_placement(connection):
 # ---------------------------------------------------------------------
 
 def prompt_ship_placement():
-    """
-    Ask the player to manually position all five ships.
-
-    The player enters a starting coordinate and orientation for
-    each ship. The complete fleet is validated before it is returned.
-    """
+    """Ask the player to manually position all five ships."""
 
     print_separator()
     print("SHIP PLACEMENT")
@@ -728,7 +662,6 @@ def prompt_ship_placement():
                 }
             )
 
-        # Validate the complete fleet, including overlaps and boundaries.
         valid, error_text, placements = validate_fleet(ship_list)
 
         if valid:
@@ -740,13 +673,7 @@ def prompt_ship_placement():
 
 
 def place_ships(connection):
-    """
-    Submit the complete fleet to the server.
-
-    If the server rejects the fleet, allow the player to correct it.
-
-    Returns the first state update received after fleet submission.
-    """
+    """Submit the complete fleet to the server."""
 
     while True:
 
@@ -802,12 +729,7 @@ def place_ships(connection):
 
 
 def wait_for_game_start(connection):
-    """
-    Wait for the server to start the game.
-
-    Returns the first STATE_UPDATE reporting active gameplay,
-    or a GAME_OVER message if the game ends first.
-    """
+    """Wait for the server to start the game."""
 
     print("\nWaiting for both fleets to be accepted...")
 
@@ -929,17 +851,13 @@ def display_last_move(payload):
     sunk_ship = last_move.get("sunk_ship")
 
     if result == "HIT":
-        print(
-            f"Player {player_id} hit at {coordinate}!"
-        )
+        print(f"Player {player_id} hit at {coordinate}!")
 
         if sunk_ship:
             print(f"They sank your {sunk_ship}!")
 
     elif result == "MISS":
-        print(
-            f"Player {player_id} missed at {coordinate}."
-        )
+        print(f"Player {player_id} missed at {coordinate}.")
 
 
 def display_state(payload):
@@ -959,11 +877,7 @@ def display_state(payload):
 # ---------------------------------------------------------------------
 
 def prompt_shot():
-    """
-    Ask the player for a coordinate to fire at.
-
-    Returns zero-based row and column values.
-    """
+    """Ask the player for a coordinate to fire at."""
 
     while True:
 
@@ -981,6 +895,50 @@ def prompt_shot():
 
         except ValueError as error:
             print(f"Invalid coordinate: {error}")
+
+
+def receive_while_waiting_for_turn(connection):
+    """
+    Wait for a server message while monitoring terminal input.
+
+    If the player enters a coordinate before their turn, consume
+    that input and reject it instead of allowing the terminal
+    to buffer it for their next turn.
+
+    This uses select() to monitor the server socket and stdin.
+    """
+
+    while True:
+
+        # If a complete message is already buffered, process it.
+        if b"\n" in connection.input_buffer:
+            return connection.receive()
+
+        # Wait for either server data or terminal input.
+        readable, _, _ = select.select(
+            [connection.socket, sys.stdin],
+            [],
+            [],
+        )
+
+        # Check terminal input first. This prevents a coordinate
+        # entered during the opponent's turn from being saved
+        # for the next time input() is called.
+        if sys.stdin in readable:
+
+            attempted_input = sys.stdin.readline()
+
+            if not attempted_input:
+                raise KeyboardInterrupt
+
+            if attempted_input.strip():
+                print("\nMOVE REJECTED!")
+                print("It is not your turn.")
+                print("Please wait until your turn is announced.")
+
+        # Process a server message if one is available.
+        if connection.socket in readable:
+            return connection.receive()
 
 
 # ---------------------------------------------------------------------
@@ -1017,8 +975,8 @@ def run_game(connection, player_id, initial_state=None):
     The client only prompts for a shot when the server identifies
     this player's ID as the active player.
 
-    initial_state allows the client to display the latest server
-    state immediately after a successful reconnection.
+    While waiting for the opponent, terminal input is monitored
+    and rejected instead of being buffered for the next turn.
 
     Returns:
         "game_over" when the server ends the game.
@@ -1067,14 +1025,58 @@ def run_game(connection, player_id, initial_state=None):
 
         active_player = payload.get("active_player")
 
-        # It is not this client's turn, so wait for another update.
+        # ---------------------------------------------------------
+        # NEW: Wait for the opponent's turn without buffering input.
+        # ---------------------------------------------------------
+
         if active_player != player_id:
+
+            print("\nWaiting for your turn...")
+
+            while True:
+
+                waiting_message = (
+                    receive_while_waiting_for_turn(connection)
+                )
+
+                waiting_type = waiting_message.get("msg_type")
+                waiting_payload = waiting_message.get(
+                    "payload",
+                    {},
+                )
+
+                # Connection notifications do not change the turn.
+                if handle_notification(waiting_message):
+                    continue
+
+                if waiting_type == "GAME_OVER":
+                    display_game_over(waiting_payload)
+                    return "game_over"
+
+                if waiting_type == "ERROR":
+                    print_error(
+                        waiting_payload.get(
+                            "message",
+                            "Unknown server error.",
+                        )
+                    )
+                    continue
+
+                if waiting_type == "STATE_UPDATE":
+
+                    # Save the update so the outer loop can display
+                    # the new board and determine whose turn it is.
+                    next_message = waiting_message
+                    break
+
             continue
+
+        # ---------------------------------------------------------
+        # It is this player's turn.
+        # ---------------------------------------------------------
 
         print("\nYour turn!")
 
-        # Keep prompting if the server rejects a shot.
-        # A valid shot will cause the server to send a new state.
         while True:
 
             shot = prompt_shot()
@@ -1099,8 +1101,6 @@ def run_game(connection, player_id, initial_state=None):
             response_payload = response.get("payload", {})
 
             if handle_notification(response):
-                # The server may notify us while we are waiting.
-                # Continue waiting for the move response.
                 continue
 
             if response_type == "ERROR":
@@ -1129,15 +1129,9 @@ def run_game(connection, player_id, initial_state=None):
 # ---------------------------------------------------------------------
 
 def board_contains_ships(payload):
-    """
-    Determine whether the server reports ships on this player's board.
-
-    A non-empty ships list indicates that fleet placement has
-    already been completed.
-    """
+    """Determine whether the server reports ships on this player's board."""
 
     your_board = payload.get("your_board", {})
-
     ships = your_board.get("ships", [])
 
     return bool(ships)
@@ -1147,10 +1141,7 @@ def resume_game(connection, player_id, initial_state=None):
     """
     Determine which part of the game the player should resume.
 
-    This function is used after both initial connection and
-    successful reconnection.
-
-    It prevents a returning player from being asked to place ships
+    Prevents a returning player from being asked to place ships
     again if the server already has their fleet.
     """
 
@@ -1158,8 +1149,6 @@ def resume_game(connection, player_id, initial_state=None):
 
     while True:
 
-        # If no state update is available, wait for the lobby to
-        # report that both players are connected.
         if state_message is None:
             state_message = wait_for_ship_placement(connection)
 
@@ -1190,7 +1179,6 @@ def resume_game(connection, player_id, initial_state=None):
         if stage == "placing_ships":
 
             if board_contains_ships(payload):
-                # The player already submitted their fleet.
                 print(
                     "\nYour previously submitted fleet "
                     "has been restored."
@@ -1199,7 +1187,6 @@ def resume_game(connection, player_id, initial_state=None):
                 state_message = wait_for_game_start(connection)
                 continue
 
-            # No ships are present, so placement still needs to happen.
             state_message = place_ships(connection)
             continue
 
@@ -1212,8 +1199,6 @@ def resume_game(connection, player_id, initial_state=None):
             state_message = wait_for_game_start(connection)
             continue
 
-        # If the server sends an unfamiliar stage, wait for its
-        # next update rather than assuming the game has started.
         state_message = None
 
 
@@ -1248,8 +1233,6 @@ def main():
 
     connection = None
 
-    # Ask for the player name before looking for a saved session.
-    # This lets each player retrieve their own token.
     player_name = input(
         "Enter your player name: "
     ).strip()
@@ -1265,15 +1248,10 @@ def main():
 
     try:
 
-        # ---------------------------------------------------------
-        # Check for an existing session
-        # ---------------------------------------------------------
-
+        # Check for an existing session.
         if session_data is not None:
 
-            print(
-                "\nA saved Battleship session was found."
-            )
+            print("\nA saved Battleship session was found.")
 
             reconnect_choice = input(
                 "Would you like to reconnect to that game? (Y/n): "
@@ -1289,10 +1267,7 @@ def main():
 
                 session_data = None
 
-        # ---------------------------------------------------------
-        # Initial connection or reconnection
-        # ---------------------------------------------------------
-
+        # Initial connection or reconnection.
         if session_data is not None:
 
             connection, player_id, initial_state = (
@@ -1320,10 +1295,7 @@ def main():
                 args.port,
             )
 
-        # ---------------------------------------------------------
-        # Continue playing
-        # ---------------------------------------------------------
-
+        # Continue playing.
         while True:
 
             try:
@@ -1351,8 +1323,6 @@ def main():
                         "during the grace period."
                     )
 
-                    # A normal DISCONNECT tells the server to start
-                    # the same reconnection grace period.
                     try:
                         connection.send(
                             make_message("DISCONNECT")
@@ -1364,16 +1334,11 @@ def main():
 
             except (ConnectionError, OSError) as error:
 
-                print(
-                    f"\nConnection problem: {error}"
-                )
+                print(f"\nConnection problem: {error}")
 
-                # Close the old socket. The server should detect
-                # the disconnect and begin the grace period.
                 connection.close()
                 connection = None
 
-                # Reload this player's own saved session.
                 session_data = load_session(
                     args.hostname,
                     args.port,
@@ -1387,7 +1352,6 @@ def main():
                     )
                     break
 
-                # Try to restore the original player record.
                 connection, player_id, initial_state = (
                     attempt_reconnection(
                         session_data,
