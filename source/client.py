@@ -178,12 +178,35 @@ class MessageConnection:
     and separates complete messages using newline delimiters.
     """
 
+
     def __init__(self, hostname, port):
-        self.socket = socket.create_connection(
-            (hostname, port),
-            timeout=5,
+        # Resolve the hostname explicitly to an IPv4 address.
+        try:
+            server_ip = socket.gethostbyname(hostname)
+
+        except socket.gaierror as error:
+            raise ConnectionError(
+                f"Could not resolve server hostname '{hostname}'. "
+                "Check your Cisco router's DNS configuration."
+            ) from error
+
+        # Create an IPv4 TCP socket.
+        self.socket = socket.socket(
+            socket.AF_INET,
+            socket.SOCK_STREAM,
         )
 
+        # Set a timeout while establishing the connection.
+        self.socket.settimeout(5)
+
+        try:
+            self.socket.connect((server_ip, port))
+
+        except OSError:
+            self.socket.close()
+            raise
+
+        # Return to blocking mode for normal game communication.
         self.socket.settimeout(None)
 
         self.input_buffer = b""
