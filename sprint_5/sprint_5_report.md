@@ -23,7 +23,7 @@ I also have a version uploaded directly onto GitHub.
 **Screenshot: Timeouts and RTT delays during message exchanges.**
 
 - Stateful Reconnection Console Logs
-- 
+![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/sprint5_stateful_reconnection.png?raw=true)
 # Part B: Architectural Choices & Project Retrospective
 # Part B: Architectural Choices & Project Retrospective
 
