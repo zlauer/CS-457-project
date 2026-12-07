@@ -9,21 +9,21 @@ I also have a version uploaded directly onto GitHub.
 - CML Link Condition Parameters
 **Screenshot: active CML Link Condition properties on Gi0/3 (or client link) confirming 100ms–250ms latency, 20ms jitter, and 5–10% packet drop.**
 
-  ![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/screenshot%20of%20connected%20clients%20and%20link%20connection%20latency.png?raw=true)
+  ![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/images/screenshot%20of%20connected%20clients%20and%20link%20connection%20latency.png?raw=true)
   
 - Wireshark Link Degradation Analysis
 **Screenshot: TCP Retransmissions (tcp.analysis.retransmission).**
 
-![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/tcp.analysis.retransmission.png?raw=true)
+![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/images/tcp.analysis.retransmission.png?raw=true)
   
 **Screenshot: TCP Duplicate ACKs (tcp.analysis.duplicate_ack) and out-of-order delivery.**
 
-![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/tcp.analysis.duplicate_ack.png?raw=true)
+![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/images/tcp.analysis.duplicate_ack.png?raw=true)
 
 **Screenshot: Timeouts and RTT delays during message exchanges.**
 
 - Stateful Reconnection Console Logs
-![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/sprint5_stateful_reconnection.png?raw=true)
+![-](https://github.com/zlauer/CS-457-project/blob/main/sprint_5/images/sprint5_stateful_reconnection.png?raw=true)
 
 # Part B: Architectural Choices & Project Retrospective
 
