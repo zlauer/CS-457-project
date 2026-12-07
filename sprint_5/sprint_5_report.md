@@ -6,4 +6,13 @@ Of better quality:
 I also have a version uploaded directly onto GitHub.
 
 # Part A: Impairment & Stateful Reconnection Testing
+- CML Link Condition Parameters
+- Wireshark Link Degradation Analysis
+- Stateful Reconnection Console Logs
+- 
 # Part B: Architectural Choices & Project Retrospective
+- Architectural Model Selection(Threaders vs Selectors)
+- Library Choices and Rationale
+# Project Retrospective
+- **What went well:**
+- **What Could Be Improved:**
