@@ -7,7 +7,11 @@ I also have a version uploaded directly onto GitHub.
 
 # Part A: Impairment & Stateful Reconnection Testing
 - CML Link Condition Parameters
+**Screenshot: active CML Link Condition properties on Gi0/3 (or client link) confirming 100ms–250ms latency, 20ms jitter, and 5–10% packet drop.**
 - Wireshark Link Degradation Analysis
+**Screenshot: TCP Retransmissions (tcp.analysis.retransmission).**
+**Screenshot: TCP Duplicate ACKs (tcp.analysis.duplicate_ack) and out-of-order delivery.**
+**Screenshot: Timeouts and RTT delays during message exchanges.**
 - Stateful Reconnection Console Logs
 - 
 # Part B: Architectural Choices & Project Retrospective
